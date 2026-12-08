@@ -9,11 +9,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import requests
+from httpx import ASGITransport, AsyncClient
 from PIL import Image
 
 from app import errors
 from app.config import Settings
 from app.errors import ServiceError
+from app.main import create_app
 from app.pipeline.pipeline import ScanResult
 from app.routers.detect import detect_async
 from app.schemas import DetectAsyncRequest
@@ -63,6 +65,70 @@ def make_request(settings: Settings | None = None, loaded: bool = True, pending_
 
 
 class DetectAsyncTests(unittest.IsolatedAsyncioTestCase):
+    @patch("app.routers.detect.send_webhook")
+    @patch("app.routers.detect.process_image")
+    @patch("app.routers.detect.requests.get")
+    async def test_http_accepts_job_and_releases_queue_even_if_webhook_delivery_raises(
+        self, mock_get, mock_process, mock_delivery,
+    ):
+        mock_get.return_value = Mock(
+            status_code=200, content=png_bytes(), headers={"Content-Type": "image/png"},
+        )
+        mock_process.return_value = ScanResult([detection()], None, 64, 48)
+        mock_delivery.side_effect = RuntimeError("callback unavailable")
+        app = create_app()
+        setup = make_request(Settings(device="cpu", service_token="test-token"))
+        app.state.settings = setup.app.state.settings
+        app.state.engines = setup.app.state.engines
+
+        body = {
+            "request_id": "req-accepted",
+            "image_url": "https://storage.example.test/photo.png",
+            "callback_url": "https://backend.example.test/api/webhooks/scan",
+        }
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post("/api/v1/detect-async", json=body, headers={
+                "X-Service-Token": "test-token",
+            })
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(response.json(), {"request_id": "req-accepted", "status": "QUEUED"})
+            await asyncio.gather(*list(app.state.background_tasks))
+
+        self.assertEqual(app.state.pending_jobs, 0)
+        self.assertFalse(app.state.background_tasks)
+        mock_delivery.assert_awaited_once()
+        url, payload, _ = mock_delivery.await_args.args
+        self.assertEqual(url, body["callback_url"])
+        self.assertEqual(payload["request_id"], body["request_id"])
+        self.assertEqual(payload["status"], "DONE")
+
+    @patch("app.routers.detect.requests.get")
+    async def test_http_rejects_missing_token_and_reports_full_queue_without_downloading(self, mock_get):
+        app = create_app()
+        setup = make_request(Settings(device="cpu", service_token="test-token", max_queue_size=1))
+        app.state.settings = setup.app.state.settings
+        app.state.engines = setup.app.state.engines
+        app.state.pending_jobs = 1
+        body = {
+            "request_id": "req-over-capacity",
+            "image_url": "https://storage.example.test/photo.png",
+            "callback_url": "https://backend.example.test/api/webhooks/scan",
+        }
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            unauthorized = await client.post("/api/v1/detect-async", json=body)
+            full = await client.post("/api/v1/detect-async", json=body, headers={
+                "X-Service-Token": "test-token",
+            })
+
+        self.assertEqual(unauthorized.status_code, 401)
+        self.assertEqual(unauthorized.json()["error"]["code"], errors.UNAUTHORIZED)
+        self.assertEqual(full.status_code, 503)
+        self.assertEqual(full.json()["error"]["code"], errors.QUEUE_FULL)
+        self.assertEqual(app.state.pending_jobs, 1)
+        self.assertFalse(app.state.background_tasks)
+        mock_get.assert_not_called()
+
     @patch("app.webhook.requests.post")
     @patch("app.routers.detect.process_image")
     @patch("app.routers.detect.requests.get")
@@ -185,6 +251,20 @@ class DetectAsyncTests(unittest.IsolatedAsyncioTestCase):
             hashlib.sha256,
         ).hexdigest()
         self.assertEqual(last_kwargs["headers"]["X-Webhook-Signature"], expected)
+
+    @patch("app.webhook.requests.post")
+    async def test_send_webhook_does_not_retry_a_client_error(self, mock_post):
+        mock_post.return_value = Mock(status_code=400)
+        settings = Settings(device="cpu", webhook_max_retries=3, webhook_retry_delay_s=0.0)
+
+        delivered = await send_webhook(
+            "https://backend.example.test/api/webhooks/scan",
+            {"request_id": "req-invalid-callback", "status": "DONE"},
+            settings,
+        )
+
+        self.assertFalse(delivered)
+        mock_post.assert_called_once()
 
 
 if __name__ == "__main__":
